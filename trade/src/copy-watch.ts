@@ -183,9 +183,22 @@ async function currentSignature(path: string): Promise<string> {
 
 type ChildResult = { code: number | null; output: string; error?: string };
 
+function nodeSupportsUseEnvProxy(): boolean {
+  // --use-env-proxy exists on Node 22.13+ / 23+; this host runs Node 20.
+  const [major, minor = 0] = process.versions.node.split('.').map(Number);
+  return major > 22 || (major === 22 && minor >= 13);
+}
+
 function runBuyer(args: string[]): Promise<ChildResult> {
   return new Promise((resolvePromise) => {
-    const child = spawn(process.execPath, ['--use-env-proxy', '--import', 'tsx', resolve(TRADE_DIR, 'src', 'buy.ts'), ...args], {
+    const nodeArgs = [
+      ...(nodeSupportsUseEnvProxy() ? ['--use-env-proxy'] : []),
+      '--import',
+      'tsx',
+      resolve(TRADE_DIR, 'src', 'buy.ts'),
+      ...args,
+    ];
+    const child = spawn(process.execPath, nodeArgs, {
       cwd: TRADE_DIR, env: process.env, windowsHide: true,
     });
     let output = '';
