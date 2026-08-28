@@ -60,6 +60,17 @@ const pollMs = readPositiveEnv('COPY_POLL_MS', 250);
 if (pollMs < 50) throw new Error('COPY_POLL_MS must be at least 50.');
 const sellAfterSeconds = readPositiveEnv('COPY_SELL_AFTER_SECONDS', 0, 7 * 24 * 60 * 60);
 if (!Number.isInteger(sellAfterSeconds)) throw new Error('COPY_SELL_AFTER_SECONDS must be a whole number of seconds.');
+// Accept the user's COPY_SELL_PRECENT spelling; COPY_SELL_PERCENT is an alias.
+const sellPercent = readPositiveEnv(
+  process.env.COPY_SELL_PRECENT !== undefined && process.env.COPY_SELL_PRECENT.trim() !== ''
+    ? 'COPY_SELL_PRECENT'
+    : 'COPY_SELL_PERCENT',
+  100,
+  100,
+);
+if (!Number.isInteger(sellPercent) || sellPercent < 1) {
+  throw new Error('COPY_SELL_PRECENT/COPY_SELL_PERCENT must be an integer from 1 to 100.');
+}
 const maxSignalAgeSeconds = readPositiveEnv('COPY_MAX_SIGNAL_AGE_SECONDS', 5, 24 * 60 * 60);
 if (!Number.isInteger(maxSignalAgeSeconds)) throw new Error('COPY_MAX_SIGNAL_AGE_SECONDS must be a whole number of seconds.');
 const executionEnabled = process.env.COPY_EXECUTION?.trim().toLowerCase() === 'true';
@@ -83,6 +94,33 @@ function cappedBuyUsd(signalUsd: number): number {
   if (maxPercent > 0) caps.push(signalUsd * (maxPercent / 100));
   if (maxUsd > 0) caps.push(maxUsd);
   return Math.min(...caps);
+}
+
+// Known native/bridged stables on the three copy chains. Symbol matching covers
+// unnamed wrappers; addresses catch the common venues even when symbols differ.
+const STABLE_TOKEN_ADDRESSES = new Set([
+  // Base
+  '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', // USDC
+  '0xfde4c96c8593536e31f229ea8f37b2ada2699bb2', // USDT
+  '0x50c5725949a6f0c72e6c4a641f24049a917db0cb', // DAI
+  '0x820c137fa70c40111f16a975d5c7aa9eb83abedc', // USDG
+  // BSC
+  '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d', // USDC
+  '0x55d398326f99059ff775485246999027b3197955', // USDT
+  '0x1af3fda7189fdf57e901fc96279c6e2acddd7c4b', // DAI
+  '0xc5f0f7b667101a6909e415fd26add4927cb36ee0', // FDUSD
+  '0xe80772eaf6e2e18b651f160ae29577c5f1c9b43d', // USDG (Bridged)
+  // Robinhood Chain
+  '0x5fc5360d0400a0fd4f2af552add042d716f1d168', // USD quote token in buy.ts
+]);
+
+const STABLE_SYMBOL_RE = /^(usd[a-z0-9]{0,4}|dai|frax|pyusd|tusd|busd|usde|usdd|fdusd|rlusd|eurs|eurt)$/i;
+
+function stablecoinSkipReason(token: string, tokenName: string | null): string | null {
+  if (STABLE_TOKEN_ADDRESSES.has(token.toLowerCase())) return 'stablecoin_address';
+  const symbol = tokenName?.trim();
+  if (symbol && STABLE_SYMBOL_RE.test(symbol)) return 'stablecoin_symbol';
+  return null;
 }
 
 function jobFor(record: RelayRecord, source: CopyJob['source']): CopyJob | null {
@@ -228,9 +266,11 @@ async function runBuy(job: CopyJob): Promise<void> {
   if (buy.code !== 0 || sellAfterSeconds === 0) return;
 
   await new Promise((resolvePromise) => setTimeout(resolvePromise, sellAfterSeconds * 1_000));
-  const sell = await runBuyer(['--chain', job.chain, '--token', job.token, '--sell-all']);
+  const sell = await runBuyer([
+    '--chain', job.chain, '--token', job.token, '--sell-percent', String(sellPercent),
+  ]);
   await appendFile(EXECUTION_FILE, `${JSON.stringify({
-    id: job.id, action: 'sell_all', chain: job.chain, token: job.token, sellAfterSeconds,
+    id: job.id, action: 'sell', chain: job.chain, token: job.token, sellAfterSeconds, sellPercent,
     status: sell.code === 0 ? 'completed' : 'failed', exitCode: sell.code, error: sell.error, output: sell.output,
   })}\n`, 'utf8');
 }
@@ -255,7 +295,7 @@ async function main() {
   for (const record of existing) if (record.request_id) seen.add(record.request_id);
   await saveSeen(seen);
   console.log(JSON.stringify({
-    status: 'watching', pollMs, maxUsd, maxPercent, executionEnabled, sellAfterSeconds, maxSignalAgeSeconds, baselineRecords: seen.size,
+    status: 'watching', pollMs, maxUsd, maxPercent, executionEnabled, sellAfterSeconds, sellPercent, maxSignalAgeSeconds, baselineRecords: seen.size,
   }));
 
   for (;;) {
@@ -271,6 +311,17 @@ async function main() {
       for (const record of await readRecords(path, source)) {
         const job = jobFor(record, source);
         if (!job || seen.has(job.id)) continue;
+        const stableReason = stablecoinSkipReason(job.token, job.tokenName);
+        if (stableReason) {
+          seen.add(job.id);
+          const skipped = {
+            id: job.id, action: 'skipped', reason: stableReason,
+            chain: job.chain, token: job.token, tokenName: job.tokenName, source,
+          };
+          await appendFile(SKIP_FILE, `${JSON.stringify(skipped)}\n`, 'utf8');
+          console.log(JSON.stringify(skipped));
+          continue;
+        }
         const ageSeconds = signalAgeSeconds(record);
         if (maxSignalAgeSeconds > 0 && ageSeconds !== null && ageSeconds > maxSignalAgeSeconds) {
           seen.add(job.id);

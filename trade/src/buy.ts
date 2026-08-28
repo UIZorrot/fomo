@@ -187,7 +187,7 @@ function parseArgs(argv: string[]) {
     }
     const value = argv[i + 1];
     if (!key?.startsWith('--') || !value || value.startsWith('--')) {
-      throw new Error('Usage: npm run buy -- --chain base|bsc|robinhood --token 0x... (--amount 0.01 | --amount-usd 100 | --sell-all) [--slippage-bps 600] [--dry-run]');
+      throw new Error('Usage: npm run buy -- --chain base|bsc|robinhood --token 0x... (--amount 0.01 | --amount-usd 100 | --sell-all | --sell-percent 50) [--slippage-bps 600] [--dry-run]');
     }
     values.set(key.slice(2), value);
     i += 2;
@@ -197,16 +197,30 @@ function parseArgs(argv: string[]) {
   const token = values.get('token');
   const amount = values.get('amount');
   const amountUsd = values.get('amount-usd');
+  const sellPercentRaw = values.get('sell-percent');
   const configuredMaxSlippageBps = configuredSlippageBps();
   const slippageBps = Number(values.get('slippage-bps') ?? configuredMaxSlippageBps);
 
+  let sellPercent: number | undefined;
+  if (sellAll && sellPercentRaw !== undefined) {
+    throw new Error('--sell-all cannot be combined with --sell-percent.');
+  }
+  if (sellAll) sellPercent = 100;
+  if (sellPercentRaw !== undefined) {
+    const value = Number(sellPercentRaw);
+    if (!Number.isInteger(value) || value < 1 || value > 100) {
+      throw new Error('--sell-percent must be an integer from 1 to 100.');
+    }
+    sellPercent = value;
+  }
+
   if (chain !== 'base' && chain !== 'bsc' && chain !== 'robinhood') throw new Error('--chain must be base, bsc, or robinhood.');
   if (!token || !isAddress(token)) throw new Error('--token must be a valid EVM token contract address.');
-  if (sellAll && (amount !== undefined || amountUsd !== undefined)) {
-    throw new Error('--sell-all cannot be combined with --amount or --amount-usd.');
+  if (sellPercent !== undefined && (amount !== undefined || amountUsd !== undefined)) {
+    throw new Error('--sell-all/--sell-percent cannot be combined with --amount or --amount-usd.');
   }
-  if (!sellAll && (amount === undefined) === (amountUsd === undefined)) {
-    throw new Error('Specify exactly one of --amount, --amount-usd, or --sell-all.');
+  if (sellPercent === undefined && (amount === undefined) === (amountUsd === undefined)) {
+    throw new Error('Specify exactly one of --amount, --amount-usd, --sell-all, or --sell-percent.');
   }
   if (amount && (!/^\d+(\.\d+)?$/.test(amount) || parseEther(amount) <= 0n)) {
     throw new Error('--amount must be a positive ETH/BNB amount.');
@@ -217,7 +231,7 @@ function parseArgs(argv: string[]) {
   if (!Number.isInteger(slippageBps) || slippageBps < 1 || slippageBps > configuredMaxSlippageBps) {
     throw new Error(`--slippage-bps must be an integer from 1 to ${configuredMaxSlippageBps} (${configuredMaxSlippageBps / 100}%).`);
   }
-  return { chain: chain as ChainKey, token: token as Address, amount, amountUsd, slippageBps, dryRun, sellAll };
+  return { chain: chain as ChainKey, token: token as Address, amount, amountUsd, slippageBps, dryRun, sellPercent };
 }
 
 function chainConfig(key: ChainKey, requireWriteRpc: boolean): ChainConfig {
@@ -294,7 +308,10 @@ async function getOkxQuote(args: QuoteArgs): Promise<SwapQuote> {
     amount: args.amountWei.toString(),
     swapMode: 'exactIn',
     slippagePercent: String(args.slippageBps / 100),
-    priceImpactProtectionPercent: String(args.slippageBps / 100),
+    // OKX "price impact" is a value-difference check that folds in tax/fees, not
+    // pure AMM move. Keep it looser than TRADE_SLIPPAGE so 1% tax memes are not
+    // rejected before a quote returns; minReceive still enforces slippage.
+    priceImpactProtectionPercent: String(okxPriceImpactProtectionPercent()),
     userWalletAddress: args.taker,
     autoSlippage: 'false',
   }).toString();
@@ -415,6 +432,16 @@ async function getQuote(args: QuoteArgs): Promise<SwapQuote> {
   throw new Error(`No executable route: ${failures.join(' | ')}`);
 }
 
+function okxPriceImpactProtectionPercent(): number {
+  const raw = process.env.OKX_PRICE_IMPACT_PROTECTION_PERCENT?.trim();
+  if (!raw) return 50;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 1 || value > 100) {
+    throw new Error('OKX_PRICE_IMPACT_PROTECTION_PERCENT must be from 1 to 100.');
+  }
+  return value;
+}
+
 function validateQuoteSlippage(quote: SwapQuote, maxSlippageBps: number) {
   if (!quote.minBuyAmount) {
     throw new Error(`${quote.provider} did not return a minimum receive amount; refusing an unbounded trade.`);
@@ -428,13 +455,8 @@ function validateQuoteSlippage(quote: SwapQuote, maxSlippageBps: number) {
   if (minimum < requiredMinimum) {
     throw new Error(`${quote.provider} minimum receive amount permits more than the ${maxSlippageBps / 100}% slippage limit.`);
   }
-  if (quote.priceImpactPercent) {
-    // OKX documents this as percentage points (for example 0.01 means 0.01%).
-    const impactBps = Math.round(Math.abs(Number(quote.priceImpactPercent)) * 100);
-    if (Number.isFinite(impactBps) && impactBps > maxSlippageBps) {
-      throw new Error(`${quote.provider} quoted ${impactBps / 100}% price impact, above the ${maxSlippageBps / 100}% limit.`);
-    }
-  }
+  // Do not hard-reject on OKX priceImpactPercent: it measures quoted value
+  // difference (tax/fees/route), not the TRADE_SLIPPAGE minReceive bound.
 }
 
 function asBigInt(value: string | undefined): bigint | undefined {
@@ -485,8 +507,11 @@ async function main() {
 
   console.log(JSON.stringify({
     status: 'starting', chain: input.chain, buyer: account.address, token: input.token,
-    spend: input.sellAll ? 'all token balance for native gas asset' : input.amount ? `${input.amount} ${config.nativeSymbol}` : `$${input.amountUsd} maximum`,
-    slippageBps: input.slippageBps, maxAttempts: input.dryRun ? 1 : MAX_ATTEMPTS, dryRun: input.dryRun, sellAll: input.sellAll,
+    spend: input.sellPercent !== undefined
+      ? `${input.sellPercent}% of token balance for native gas asset`
+      : input.amount ? `${input.amount} ${config.nativeSymbol}` : `$${input.amountUsd} maximum`,
+    slippageBps: input.slippageBps, maxAttempts: input.dryRun ? 1 : MAX_ATTEMPTS, dryRun: input.dryRun,
+    sellPercent: input.sellPercent ?? null,
   }));
 
   let lastError: unknown;
@@ -496,8 +521,8 @@ async function main() {
       let amountWei: bigint;
       let fromToken: Address = NATIVE_TOKEN;
       let toToken: Address = input.token;
-      if (input.sellAll) {
-        amountWei = tokenBalanceBefore;
+      if (input.sellPercent !== undefined) {
+        amountWei = (tokenBalanceBefore * BigInt(input.sellPercent)) / 100n;
         fromToken = input.token;
         toToken = NATIVE_TOKEN;
         if (amountWei <= 0n) throw new Error('No token balance is available to sell.');
@@ -522,13 +547,13 @@ async function main() {
         amountWei = (desiredUsdRaw * probeWei * BigInt(10_000 - input.slippageBps)) /
           (BigInt(usdQuote.buyAmount) * 10_000n);
       }
-      if (!input.sellAll && nativeBalance <= amountWei) throw new Error(`Insufficient ${config.nativeSymbol}: the buy amount must leave gas reserve.`);
+      if (input.sellPercent === undefined && nativeBalance <= amountWei) throw new Error(`Insufficient ${config.nativeSymbol}: the buy amount must leave gas reserve.`);
       let approvalRequired = false;
       let approvalSpender: Address | undefined;
       let approvalTransactionHash: Hex | undefined;
-      if (input.sellAll) {
+      if (input.sellPercent !== undefined) {
         // 1inch validates allowance when it creates swap calldata. Check route
-        // liquidity first, then approve the exact balance before requesting it.
+        // liquidity first, then approve the exact sell amount before requesting it.
         const preQuote = await getOneInchPreQuote({
           chainId: config.chain.id, fromToken, token: toToken, amountWei, taker: account.address, slippageBps: input.slippageBps,
         });
@@ -540,7 +565,7 @@ async function main() {
         if (input.dryRun && approvalRequired) {
           console.log(JSON.stringify({
             status: 'simulated', provider: '1inch', liquiditySources: collectProtocolNames(preQuote.protocols),
-            sellTokenRaw: amountWei.toString(), approvalRequired: true, approvalSpender,
+            sellTokenRaw: amountWei.toString(), sellPercent: input.sellPercent, approvalRequired: true, approvalSpender,
             quotedBuyAmountRaw: preQuote.buyAmount,
           }));
           return;
@@ -561,7 +586,7 @@ async function main() {
         }
       }
       const quote = await getQuote({ chainId: config.chain.id, fromToken, token: toToken, amountWei, taker: account.address, slippageBps: input.slippageBps });
-      if (input.sellAll && quote.provider !== '1inch') throw new Error('Sell-all requires a 1inch route so the exact approval spender can be verified.');
+      if (input.sellPercent !== undefined && quote.provider !== '1inch') throw new Error('Token sells require a 1inch route so the exact approval spender can be verified.');
       const quotedGasPrice = asBigInt(quote.transaction.gasPrice);
       const networkGasPrice = bufferedGasPrice(await publicClient.getGasPrice());
       const gasPrice = quotedGasPrice && quotedGasPrice > networkGasPrice ? quotedGasPrice : networkGasPrice;
@@ -570,10 +595,10 @@ async function main() {
       }
 
       const transactionValue = asBigInt(quote.transaction.value) ?? 0n;
-      if (!input.sellAll && transactionValue !== amountWei) {
+      if (input.sellPercent === undefined && transactionValue !== amountWei) {
         throw new Error(`Swap calldata value ${transactionValue} does not exactly match native input ${amountWei}.`);
       }
-      if (input.sellAll && transactionValue !== 0n) {
+      if (input.sellPercent !== undefined && transactionValue !== 0n) {
         throw new Error(`Token sell calldata must not attach native value (received ${transactionValue}).`);
       }
       const request = {
@@ -589,7 +614,9 @@ async function main() {
         if (!approvalRequired) await publicClient.call(simulationRequest); // catches most reverts before signing/broadcasting
         console.log(JSON.stringify({
           status: 'simulated', provider: quote.provider, liquiditySources: quote.liquiditySources ?? [],
-          spendNativeRaw: input.sellAll ? null : amountWei.toString(), sellTokenRaw: input.sellAll ? amountWei.toString() : null,
+          spendNativeRaw: input.sellPercent === undefined ? amountWei.toString() : null,
+          sellTokenRaw: input.sellPercent !== undefined ? amountWei.toString() : null,
+          sellPercent: input.sellPercent ?? null,
           approvalRequired, approvalSpender: approvalSpender ?? null, estimatedUsdCap: input.amountUsd ?? null,
           quotedBuyAmountRaw: quote.buyAmount, minimumBuyAmountRaw: quote.minBuyAmount ?? null,
         }));
@@ -615,10 +642,12 @@ async function main() {
         status: 'success', attempt, transactionHash: hash, blockNumber: receipt.blockNumber.toString(),
         provider: quote.provider,
         liquiditySources: quote.liquiditySources ?? [],
-        spentNativeRaw: input.sellAll ? null : amountWei.toString(), estimatedUsdCap: input.amountUsd ?? null,
-        tokensReceivedRaw: input.sellAll ? null : (tokenBalanceAfter - tokenBalanceBefore).toString(),
-        tokensSoldRaw: input.sellAll ? (tokenBalanceBefore - tokenBalanceAfter).toString() : null,
-        netNativeBalanceChangeRaw: input.sellAll ? (nativeBalanceAfter - nativeBalance).toString() : null,
+        spentNativeRaw: input.sellPercent === undefined ? amountWei.toString() : null,
+        estimatedUsdCap: input.amountUsd ?? null,
+        tokensReceivedRaw: input.sellPercent === undefined ? (tokenBalanceAfter - tokenBalanceBefore).toString() : null,
+        tokensSoldRaw: input.sellPercent !== undefined ? (tokenBalanceBefore - tokenBalanceAfter).toString() : null,
+        sellPercent: input.sellPercent ?? null,
+        netNativeBalanceChangeRaw: input.sellPercent !== undefined ? (nativeBalanceAfter - nativeBalance).toString() : null,
         approvalTransactionHash: approvalTransactionHash ?? null,
         quotedBuyAmountRaw: quote.buyAmount,
         minimumBuyAmountRaw: quote.minBuyAmount ?? null,
