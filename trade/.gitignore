@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.env
+*.stdout.log
+*.stderr.log
+unified-service-health.json
+copy-watch-health.json
+unified-service-host.log

@@ -1,0 +1,13 @@
+{
+  "description": "User-supplied FOMO Solana profiles for read-only Relay analysis.",
+  "watchlist": [
+    {"name": "Unipcs", "solana": "2heJbC32Tpfcb3nbUb5ER61K11FGZVfVGtVnDm6LDogF"},
+    {"name": "pow🧲", "solana": "7eNRALuXYUJkUWTvRj5tcB7tcT43kmT5SNdkfy9fKTto"},
+    {"name": "SmokΞy", "solana": "6My97BBVoJz3j7mQWFVz5pykFxMsCs44gjhaqmczcAND"},
+    {"name": "frank", "solana": "498g1rVnFcnjBjpfw1xyqA1WvgQXUU8RWuELjxkjAayQ"},
+    {"name": "Pasterniq", "solana": "9zZCjLr9xfXfp3qdqvPh6YeaEaagepz21khLhca69B18"},
+    {"name": "Binkieee", "solana": "6zMVSeukMUMKu5tDsECh4QMqrCRZqTbTvuawztFfwNti"},
+    {"name": "Aurelius", "solana": "9BMzTpSo4URse1oN666pmexhdjpU1vA5p7LtroCFQdLU"},
+    {"name": "Rowdy", "solana": "CzU8MaRcwvwUoNkwJFLbvtFWJugcEXAhDDQqNFE4ybb7"}
+  ]
+}

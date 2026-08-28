@@ -1,0 +1,22 @@
+{
+  "name": "local-meme-buy",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "buy": "tsx src/buy.ts",
+    "watch-copy": "tsx src/copy-watch.ts",
+    "service": "tsx src/unified-service.ts",
+    "test:watch-copy": "tsx src/copy-watch.integration-test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "dotenv": "^16.6.1",
+    "viem": "^2.37.6"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3"
+  }
+}

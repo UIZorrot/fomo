@@ -2,3 +2,26 @@
 .env
 .env.*
 !.env.example
+
+# Local dependencies, credentials, binaries, and runtime output.
+**/node_modules/
+**/__pycache__/
+*.py[cod]
+*.log
+*.stdout.log
+*.stderr.log
+/Cargo.zip
+
+# Relay monitor state and captured market data are local runtime artifacts.
+/mvp/*.csv
+/mvp/*.json
+/mvp/*.jsonl
+/mvp/*.tmp
+/mvp/relay-*-report.md
+!/mvp/watchlist.json
+
+# Local trade audit/health files can contain operational history.
+/trade/copy-*.json
+/trade/copy-*.jsonl
+/trade/unified-service-health.json
+/trade/copy-watch-health.json
