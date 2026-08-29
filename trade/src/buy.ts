@@ -17,7 +17,8 @@ import { privateKeyToAccount } from 'viem/accounts';
 import { base, bsc } from 'viem/chains';
 
 const NATIVE_TOKEN = '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE' as Address;
-const ABSOLUTE_MAX_SLIPPAGE_BPS = 600;
+// Sanity ceiling only (typo guard). TRADE_SLIPPAGE_PERCENT from .env is authoritative.
+const ABSOLUTE_MAX_SLIPPAGE_BPS = 5_000;
 const MAX_ATTEMPTS = 3;
 const RECEIPT_TIMEOUT_MS = 90_000;
 
@@ -113,10 +114,12 @@ function configuredSlippageBps(): number {
   if (!/^\d+(\.\d+)?$/.test(raw)) throw new Error('TRADE_SLIPPAGE_PERCENT must be a positive percentage.');
   const percent = Number(raw);
   if (!Number.isFinite(percent) || percent <= 0 || percent > ABSOLUTE_MAX_SLIPPAGE_BPS / 100) {
-    throw new Error('TRADE_SLIPPAGE_PERCENT must be greater than 0 and no more than 6.');
+    throw new Error(`TRADE_SLIPPAGE_PERCENT must be greater than 0 and no more than ${ABSOLUTE_MAX_SLIPPAGE_BPS / 100}.`);
   }
   const bps = Math.round(percent * 100);
-  if (bps < 1 || bps > ABSOLUTE_MAX_SLIPPAGE_BPS) throw new Error('TRADE_SLIPPAGE_PERCENT is too small or exceeds 6%.');
+  if (bps < 1 || bps > ABSOLUTE_MAX_SLIPPAGE_BPS) {
+    throw new Error(`TRADE_SLIPPAGE_PERCENT is too small or exceeds ${ABSOLUTE_MAX_SLIPPAGE_BPS / 100}%.`);
+  }
   return bps;
 }
 
@@ -418,6 +421,66 @@ async function getOneInchSpender(chainId: number, apiKey: string): Promise<Addre
   return result.address as Address;
 }
 
+async function getOkxApproveSpender(chainId: number, token: Address, amountWei: bigint): Promise<Address> {
+  const requestPath = '/api/v6/dex/aggregator/approve-transaction';
+  const query = new URLSearchParams({
+    chainIndex: String(chainId),
+    tokenContractAddress: token,
+    approveAmount: amountWei.toString(),
+  }).toString();
+  const response = await fetch(`https://web3.okx.com${requestPath}?${query}`, {
+    headers: okxHeaders(`${requestPath}?${query}`),
+  });
+  const body = await response.text();
+  if (!response.ok) throw new Error(`OKX approve-transaction request failed (${response.status}): ${body.slice(0, 500)}`);
+  const envelope = JSON.parse(body) as {
+    code?: string; msg?: string; data?: Array<{ dexContractAddress?: string }>;
+  };
+  const spender = envelope.data?.[0]?.dexContractAddress;
+  if (envelope.code !== '0' || !spender || !isAddress(spender)) {
+    throw new Error(`OKX returned no approval spender: ${envelope.msg ?? body.slice(0, 500)}`);
+  }
+  return spender as Address;
+}
+
+type SellRoutePlan = {
+  provider: '1inch' | 'okx';
+  spender: Address;
+  liquiditySources?: string[];
+  quotedBuyAmountRaw?: string;
+};
+
+async function planSellRoute(args: QuoteArgs): Promise<SellRoutePlan> {
+  const failures: string[] = [];
+  try {
+    const preQuote = await getOneInchPreQuote(args);
+    const spender = await getOneInchSpender(args.chainId, requiredEnv('ONEINCH_API_KEY'));
+    return {
+      provider: '1inch',
+      spender,
+      liquiditySources: collectProtocolNames(preQuote.protocols),
+      quotedBuyAmountRaw: preQuote.buyAmount,
+    };
+  } catch (error) {
+    failures.push(error instanceof Error ? error.message : String(error));
+  }
+  try {
+    // Confirm OKX can price the sell before approving its spender.
+    const quote = await getOkxQuote(args);
+    validateQuoteSlippage(quote, args.slippageBps);
+    const spender = await getOkxApproveSpender(args.chainId, args.fromToken, args.amountWei);
+    return {
+      provider: 'okx',
+      spender,
+      liquiditySources: quote.liquiditySources,
+      quotedBuyAmountRaw: quote.buyAmount,
+    };
+  } catch (error) {
+    failures.push(error instanceof Error ? error.message : String(error));
+  }
+  throw new Error(`No executable sell route: ${failures.join(' | ')}`);
+}
+
 async function getQuote(args: QuoteArgs): Promise<SwapQuote> {
   const failures: string[] = [];
   for (const provider of [getOneInchQuote, getOkxQuote]) {
@@ -430,6 +493,12 @@ async function getQuote(args: QuoteArgs): Promise<SwapQuote> {
     }
   }
   throw new Error(`No executable route: ${failures.join(' | ')}`);
+}
+
+async function getQuoteFromProvider(args: QuoteArgs, provider: '1inch' | 'okx'): Promise<SwapQuote> {
+  const quote = await (provider === '1inch' ? getOneInchQuote(args) : getOkxQuote(args));
+  validateQuoteSlippage(quote, args.slippageBps);
+  return quote;
 }
 
 function okxPriceImpactProtectionPercent(): number {
@@ -551,22 +620,24 @@ async function main() {
       let approvalRequired = false;
       let approvalSpender: Address | undefined;
       let approvalTransactionHash: Hex | undefined;
+      let quote: SwapQuote;
+      const quoteArgs: QuoteArgs = {
+        chainId: config.chain.id, fromToken, token: toToken, amountWei, taker: account.address, slippageBps: input.slippageBps,
+      };
       if (input.sellPercent !== undefined) {
-        // 1inch validates allowance when it creates swap calldata. Check route
-        // liquidity first, then approve the exact sell amount before requesting it.
-        const preQuote = await getOneInchPreQuote({
-          chainId: config.chain.id, fromToken, token: toToken, amountWei, taker: account.address, slippageBps: input.slippageBps,
-        });
-        approvalSpender = await getOneInchSpender(config.chain.id, requiredEnv('ONEINCH_API_KEY'));
+        // Prefer 1inch; if it has no sell liquidity, fall back to OKX and approve
+        // that provider's spender before requesting executable calldata.
+        const sellPlan = await planSellRoute(quoteArgs);
+        approvalSpender = sellPlan.spender;
         const allowance = await publicClient.readContract({
           address: input.token, abi: allowanceAbi, functionName: 'allowance', args: [account.address, approvalSpender],
         });
         approvalRequired = allowance < amountWei;
         if (input.dryRun && approvalRequired) {
           console.log(JSON.stringify({
-            status: 'simulated', provider: '1inch', liquiditySources: collectProtocolNames(preQuote.protocols),
+            status: 'simulated', provider: sellPlan.provider, liquiditySources: sellPlan.liquiditySources ?? [],
             sellTokenRaw: amountWei.toString(), sellPercent: input.sellPercent, approvalRequired: true, approvalSpender,
-            quotedBuyAmountRaw: preQuote.buyAmount,
+            quotedBuyAmountRaw: sellPlan.quotedBuyAmountRaw ?? null,
           }));
           return;
         }
@@ -584,9 +655,10 @@ async function main() {
           const approvalReceipt = await publicClient.waitForTransactionReceipt({ hash: approvalTransactionHash, confirmations: 1, timeout: RECEIPT_TIMEOUT_MS });
           if (approvalReceipt.status !== 'success') throw new Error(`Exact token approval reverted on-chain: ${approvalTransactionHash}`);
         }
+        quote = await getQuoteFromProvider(quoteArgs, sellPlan.provider);
+      } else {
+        quote = await getQuote(quoteArgs);
       }
-      const quote = await getQuote({ chainId: config.chain.id, fromToken, token: toToken, amountWei, taker: account.address, slippageBps: input.slippageBps });
-      if (input.sellPercent !== undefined && quote.provider !== '1inch') throw new Error('Token sells require a 1inch route so the exact approval spender can be verified.');
       const quotedGasPrice = asBigInt(quote.transaction.gasPrice);
       const networkGasPrice = bufferedGasPrice(await publicClient.getGasPrice());
       const gasPrice = quotedGasPrice && quotedGasPrice > networkGasPrice ? quotedGasPrice : networkGasPrice;
@@ -664,7 +736,7 @@ async function main() {
       if (input.dryRun) break;
     }
   }
-  throw new Error(`Purchase failed after ${maxAttempts} attempt${maxAttempts === 1 ? '' : 's'}: ${safeErrorMessage(lastError)}`);
+  throw new Error(`Trade failed after ${maxAttempts} attempt${maxAttempts === 1 ? '' : 's'}: ${safeErrorMessage(lastError)}`);
 }
 
 main().catch((error) => {
